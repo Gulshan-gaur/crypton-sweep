@@ -28,6 +28,10 @@ CLI. It combines live network evidence with CycloneDX software and cryptographic
 - Explicit distinction between successful TLS evidence, failed probes, and no probe requested.
 - Detection signals for RSA, ECDSA, X25519, ML-KEM/Kyber, ML-DSA/Dilithium, and Falcon.
 - Classical-only, PQC-capable, hybrid, and unknown cryptographic states.
+- Authorized source-tree cryptography scan with `scan` (`crypto-scan` remains an alias).
+- Source evidence for OpenSSL, libssl, wolfSSL, mbedTLS, BoringSSL, rustls, liboqs, TLS APIs,
+  classical algorithms, and PQC algorithm references.
+- File and line evidence attached to migration findings.
 
 ### MQTT and Brownfield Assessment
 
@@ -96,6 +100,8 @@ CLI. It combines live network evidence with CycloneDX software and cryptographic
 - A TCP connection proves reachability, not encryption or authentication.
 - A failed TLS probe is not proof of a vulnerability.
 - SBOM/CBOM evidence describes inventory; it does not prove runtime negotiation.
+- Source scan evidence identifies likely migration candidates; it does not prove that a matched
+  code path is built, enabled, or negotiated in production.
 - The scanner runs from its execution vantage point and cannot see inaccessible VLANs, filtered
   ports, loopback-only services, or hosts outside the authorized scope.
 - Reports are local by default; scan results are not uploaded automatically.

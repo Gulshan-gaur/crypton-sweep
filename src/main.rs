@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -55,6 +55,13 @@ enum CommandKind {
     Inventory {
         input: PathBuf,
         #[arg(short, long, default_value = "scan.json")]
+        out: PathBuf,
+    },
+    /// Scan an authorized source tree for cryptographic libraries, APIs, algorithms, and TLS configuration.
+    #[command(name = "scan", visible_alias = "crypto-scan")]
+    CryptoScan {
+        path: PathBuf,
+        #[arg(short, long, default_value = "crypto-scan.json")]
         out: PathBuf,
     },
     /// Render a JSON report as a self-contained offline HTML dashboard.
@@ -366,6 +373,17 @@ fn run_command(command: CommandKind) -> Result<()> {
                 println!("[crypton-sweep] the CycloneDX document has no top-level components.");
             }
         }
+        CommandKind::CryptoScan { path, out } => {
+            let report = crypto_scan(&path)?;
+            write_json(&out, &report)?;
+            println!(
+                "[crypton-sweep] scanned {} source evidence file(s); {} high-risk, {} PQC-capable; wrote {}",
+                report.summary.assets,
+                report.summary.high_risk,
+                report.summary.pqc_ready,
+                out.display()
+            );
+        }
         CommandKind::Report { input, out, format } => {
             let report: ScanReport = serde_json::from_slice(&fs::read(&input)?)
                 .with_context(|| format!("invalid scan report {}", input.display()))?;
@@ -565,7 +583,7 @@ fn print_shell_header() {
 
 fn print_shell_help() {
     println!(
-        "\nCommands\n  discover ...          Scan authorized network targets\n  inventory <file>      Read a CycloneDX SBOM/CBOM\n  dashboard <file>      Generate the browser report\n  serve <file>          Generate and open the report locally\n  report <file>         Render JSON or HTML output\n  export-cyclonedx ...  Export SBOM, CBOM, or combined BOM\n\nSlash aliases\n  /discover ...  /inventory ...  /dashboard ...  /serve ...\n  /report ...    /export-cyclonedx ...  /help  /clear  /exit\n\nExamples\n  /discover --target 192.168.1.1-38 --ports 443,1883 --tls --out reports/range.json\n  /serve reports/range.json --out-dir reports\n"
+        "\nCommands\n  scan <path>           Scan source code for crypto/PQC evidence\n  discover ...          Scan authorized network targets\n  inventory <file>      Read a CycloneDX SBOM/CBOM\n  dashboard <file>      Generate the browser report\n  serve <file>          Generate and open the report locally\n  report <file>         Render JSON or HTML output\n  export-cyclonedx ...  Export SBOM, CBOM, or combined BOM\n\nSlash aliases\n  /scan ...  /discover ...  /inventory ...  /dashboard ...\n  /serve ...  /report ...  /export-cyclonedx ...  /help  /clear  /exit\n\nExamples\n  /scan /path/to/repository --out reports/repo-crypto.json\n  /discover --target 192.168.1.1-38 --ports 443,1883 --tls --out reports/range.json\n  /serve reports/range.json --out-dir reports\n"
     );
 }
 
@@ -1054,6 +1072,257 @@ fn inventory(path: &PathBuf) -> Result<ScanReport> {
         Utc::now().to_rfc3339(),
         0.0,
     ))
+}
+
+fn crypto_scan(path: &Path) -> Result<ScanReport> {
+    if !path.exists() {
+        anyhow::bail!("source path does not exist: {}", path.display());
+    }
+    let started_at = Utc::now().to_rfc3339();
+    let timer = Instant::now();
+    let mut files = Vec::new();
+    collect_source_files(path, &mut files)?;
+    let mut assets = Vec::new();
+    let mut targets = Vec::new();
+
+    for file in files {
+        let bytes = fs::read(&file)?;
+        if bytes.len() > 2 * 1024 * 1024 || bytes.contains(&0) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let lower = text.to_lowercase();
+        let filename = file.to_string_lossy().to_lowercase();
+        let indicators = source_indicators(&lower, &filename);
+        if indicators.is_empty() {
+            continue;
+        }
+
+        let mut crypto = CryptoProfile::default();
+        for (needle, algorithm) in [
+            ("rsa", "RSA"),
+            ("ecdsa", "ECDSA"),
+            ("x25519", "X25519"),
+            ("secp256", "ECDSA"),
+            ("diffie-hellman", "Diffie-Hellman"),
+            ("ml-kem", "ML-KEM"),
+            ("kyber", "Kyber"),
+            ("ml-dsa", "ML-DSA"),
+            ("dilithium", "Dilithium"),
+            ("falcon", "Falcon"),
+        ] {
+            if lower.contains(needle) && !crypto.algorithms.iter().any(|a| a == algorithm) {
+                crypto.algorithms.push(algorithm.into());
+            }
+        }
+        crypto.pqc_supported = crypto
+            .algorithms
+            .iter()
+            .any(|a| ["ML-KEM", "Kyber", "ML-DSA", "Dilithium", "Falcon"].contains(&a.as_str()));
+        crypto.hybrid_supported =
+            crypto.algorithms.iter().any(|a| a == "X25519") && crypto.pqc_supported;
+        crypto.quantum_vulnerable = crypto
+            .algorithms
+            .iter()
+            .any(|a| ["RSA", "ECDSA", "X25519", "Diffie-Hellman"].contains(&a.as_str()));
+        crypto.encryption_observed = true;
+        crypto.evidence = "source_scan".into();
+
+        let (mut risk, mut findings, recommendation) = assess(&crypto, None, 0);
+        if !crypto.quantum_vulnerable && !crypto.pqc_supported {
+            risk.score = risk.score.max(10);
+            risk.level = "medium".into();
+            findings.push(Finding {
+                code: "CRYPTO-OBSERVED".into(),
+                severity: "medium".into(),
+                title: "Cryptographic implementation signal observed".into(),
+                detail: format!(
+                    "Detected {} in source/configuration, but no supported algorithm was identified. Confirm the active runtime configuration.",
+                    indicators.join(", ")
+                ),
+            });
+        }
+        if crypto.quantum_vulnerable {
+            findings.push(Finding {
+                code: "PQC-SOURCE-001".into(),
+                severity: "high".into(),
+                title: "Classical cryptography referenced in source".into(),
+                detail: format!(
+                    "Detected {}. This is migration evidence, not proof that every deployed connection uses these algorithms.",
+                    indicators.join(", ")
+                ),
+            });
+        }
+        if crypto.pqc_supported {
+            findings.push(Finding {
+                code: "PQC-SOURCE-002".into(),
+                severity: "info".into(),
+                title: "Post-quantum cryptography signal detected".into(),
+                detail: "A PQC algorithm or library reference was found. Validate build flags, negotiated groups, and deployment reachability before claiming PQC coverage.".into(),
+            });
+        }
+
+        let evidence = text
+            .lines()
+            .enumerate()
+            .filter_map(|(number, line)| {
+                let line_lower = line.to_lowercase();
+                indicators
+                    .iter()
+                    .any(|indicator| line_lower.contains(&indicator.to_lowercase()))
+                    .then(|| format!("{}:{}: {}", file.display(), number + 1, line.trim()))
+            })
+            .take(12)
+            .collect::<Vec<_>>();
+        let id = format!("source:{}", file.display());
+        targets.push(id.clone());
+        assets.push(Asset {
+            id,
+            host: file.display().to_string(),
+            port: 0,
+            service: "source cryptography".into(),
+            protocol: "source".into(),
+            reachable: true,
+            latency_ms: None,
+            connection: ProbeEvidence {
+                attempted: true,
+                outcome: "read".into(),
+                ..ProbeEvidence::default()
+            },
+            tls_probe: ProbeEvidence {
+                attempted: false,
+                outcome: "not_applicable".into(),
+                ..ProbeEvidence::default()
+            },
+            service_detection: ServiceDetection {
+                name: "source cryptography".into(),
+                method: "crypton_source_scan".into(),
+                confidence: "indicator_match".into(),
+                banner_observed: false,
+            },
+            tls: None,
+            crypto,
+            risk,
+            findings: findings
+                .into_iter()
+                .chain(evidence.into_iter().map(|detail| Finding {
+                    code: "SOURCE-EVIDENCE".into(),
+                    severity: "info".into(),
+                    title: "Source evidence".into(),
+                    detail,
+                }))
+                .collect(),
+            recommendation,
+        });
+    }
+
+    Ok(finalize_report(
+        "source",
+        true,
+        vec![path.display().to_string()],
+        assets,
+        Collection {
+            method: "Crypton source cryptography scan".into(),
+            limitations: vec![
+                "Static indicators show migration evidence, not runtime negotiation.".into(),
+                "Generated code, vendored binaries, feature flags, and inactive code paths may require build and deployment validation.".into(),
+                "Run an authorized network scan or authenticated runtime collector to confirm deployed behavior.".into(),
+            ],
+            ..Collection::default()
+        },
+        started_at,
+        timer.elapsed().as_secs_f64() * 1000.0,
+    ))
+}
+
+fn collect_source_files(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    if path.is_file() {
+        files.push(path.to_path_buf());
+        return Ok(());
+    }
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let child = entry.path();
+        if child.is_dir() {
+            let name = child
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            if matches!(name, ".git" | "target" | "node_modules" | "build" | "dist") {
+                continue;
+            }
+            collect_source_files(&child, files)?;
+        } else if child.is_file() && is_source_candidate(&child) {
+            files.push(child);
+        }
+    }
+    Ok(())
+}
+
+fn is_source_candidate(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let lower = name.to_lowercase();
+    let extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
+    matches!(
+        extension,
+        "c" | "cc"
+            | "cpp"
+            | "h"
+            | "hpp"
+            | "rs"
+            | "go"
+            | "java"
+            | "js"
+            | "ts"
+            | "py"
+            | "rb"
+            | "php"
+            | "sh"
+            | "yml"
+            | "yaml"
+            | "toml"
+            | "json"
+            | "xml"
+            | "conf"
+            | "cfg"
+            | "ini"
+            | "cmake"
+    ) || matches!(lower.as_str(), "makefile" | "cmakelists.txt" | "cargo.toml")
+}
+
+fn source_indicators(text: &str, filename: &str) -> Vec<String> {
+    [
+        ("openssl", "OpenSSL"),
+        ("libssl", "OpenSSL/libssl"),
+        ("wolfssl", "wolfSSL"),
+        ("mbedtls", "mbedTLS"),
+        ("boringssl", "BoringSSL"),
+        ("rustls", "rustls"),
+        ("liboqs", "liboqs"),
+        ("ssl_ctx", "OpenSSL TLS API"),
+        ("ssl_connect", "TLS connect API"),
+        ("ssl_accept", "TLS accept API"),
+        ("rsa", "RSA"),
+        ("ecdsa", "ECDSA"),
+        ("x25519", "X25519"),
+        ("secp256", "secp256/ECDSA"),
+        ("diffie-hellman", "Diffie-Hellman"),
+        ("ml-kem", "ML-KEM"),
+        ("kyber", "Kyber"),
+        ("ml-dsa", "ML-DSA"),
+        ("dilithium", "Dilithium"),
+        ("falcon", "Falcon"),
+    ]
+    .iter()
+    .filter(|(needle, _)| text.contains(needle) || filename.contains(needle))
+    .map(|(_, label)| (*label).into())
+    .collect()
 }
 
 fn export_cyclonedx(report: &ScanReport, kind: CycloneDxKind) -> CycloneDxBom {
