@@ -134,6 +134,22 @@ Reports are self-contained HTML files with:
 - Evidence source and collection limitations
 - Browser **Save to PDF** support
 
+### Preview
+
+The interactive terminal provides a guided entry point for both direct and
+slash commands:
+
+![Crypton Sweep interactive terminal](assets/terminal.png)
+
+The generated dashboard presents the exposure profile, migration posture,
+cryptographic knowledge graph, findings, and asset evidence in one offline
+report:
+
+![Crypton Sweep cryptographic exposure report](assets/report.png)
+
+The report embeds its monochrome Crypton Sweep mark, so the HTML and saved PDF
+remain self-contained when shared with an authorized reviewer.
+
 The native server listens on `127.0.0.1:8765` by default:
 
 ```text
