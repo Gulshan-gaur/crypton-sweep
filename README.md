@@ -1,9 +1,10 @@
 # Crypton Sweep
 
 Crypton Sweep is an open-source CLI for authorized cryptographic exposure
-discovery and post-quantum migration planning. It combines source analysis,
-network TLS evidence, CycloneDX inventory, explainable findings, and an offline
-HTML report.
+discovery and post-quantum migration planning. It provides separate source
+analysis, network TLS discovery, and CycloneDX inventory workflows, each with
+explainable findings and local reports. It does not yet merge independent scan
+results into one correlated report.
 
 ## Install
 
@@ -39,6 +40,10 @@ Static scans identify migration candidates; they do not prove which code path
 is built or negotiated in production. Confirm important claims with build and
 configuration review plus an authorized runtime scan.
 
+See [Running and Interpreting Crypton Sweep](docs/running-crypton-sweep.md) for
+the command workflow, evidence levels, report category rules, and the Mosquitto
+scan-time context.
+
 ## Source Cryptography Scan
 
 Run this against an open-source checkout or an authorized local repository:
@@ -58,9 +63,14 @@ crypton-sweep serve reports/repository-crypto.json \
 
 The scan recognizes OpenSSL/libssl, wolfSSL, mbedTLS, BoringSSL, rustls,
 liboqs, TLS APIs, RSA, ECDSA, X25519, Diffie-Hellman, ML-KEM/Kyber,
-ML-DSA/Dilithium, and Falcon. Findings include source paths and matching line
-evidence. The summary reports `classical_only`, `pqc_ready`, and
-`proxy_candidates`.
+ML-DSA/Dilithium, Falcon, SLH-DSA, and SPHINCS+. Findings include source
+paths and matching line evidence. The report separates source, library,
+configuration, inventory, and runtime-negotiated PQC evidence. A source or
+configuration reference does not mean that the algorithm is enabled or used.
+The compatibility fields `pqc_supported` and `pqc_ready` count only PQC
+primitives exposed by a successful TLS handshake; they do not certify
+system-wide PQC readiness. Source reports include candidate, scanned, and
+skipped file counts and scanned bytes.
 
 Example for Mosquitto:
 
@@ -98,9 +108,11 @@ crypton-sweep discover \
   --out reports/full-host.json
 ```
 
-Port `1883` is treated as a plain MQTT migration candidate. Port `8883` is
-recognized as MQTT over TLS. A reachable port without usable TLS evidence is
-reported as not characterized, not as proof of compromise or proof of safety.
+Port `1883` is a review signal because it conventionally carries MQTT; the scan
+does not confirm the application protocol or whether it is protected. Port
+`8883` is labeled MQTT over TLS by convention. A reachable port without usable
+TLS evidence is reported as not characterized, not as proof of compromise or
+proof of safety.
 
 ## CycloneDX Inventory
 
@@ -203,11 +215,11 @@ binary; `scripts/serve_report.py` only serves an already generated HTML file.
 
 ## Release
 
-Releases use semantic-version tags such as `v0.1.2`:
+Releases use semantic-version tags such as `v0.2.0`:
 
 ```bash
 cargo publish --dry-run --locked
-git tag -a v0.1.2 -m "Crypton Sweep v0.1.2"
+git tag -a v0.2.0 -m "Crypton Sweep v0.2.0"
 git push origin main --follow-tags
 ```
 

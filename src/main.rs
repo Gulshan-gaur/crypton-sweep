@@ -134,6 +134,14 @@ struct ScanReport {
 struct Collection {
     method: String,
     port_spec: String,
+    #[serde(default)]
+    source_files_discovered: usize,
+    #[serde(default)]
+    source_files_scanned: usize,
+    #[serde(default)]
+    source_files_skipped: usize,
+    #[serde(default)]
+    source_bytes_scanned: u64,
     attempted_ports: Vec<u16>,
     attempted_port_count: usize,
     reachable_port_count: usize,
@@ -157,10 +165,20 @@ struct Summary {
     services: usize,
     reachable: usize,
     tls_services: usize,
+    /// Compatibility name retained for older report consumers; now counts
+    /// only PQC algorithms observed in a successful runtime handshake.
     pqc_ready: usize,
+    #[serde(default)]
+    pqc_signals: usize,
+    #[serde(default)]
+    pqc_runtime_verified: usize,
+    /// Runtime-negotiated classical-only TLS endpoints, not static references.
     classical_only: usize,
     high_risk: usize,
+    /// Compatibility field; count is restricted to endpoints needing proxy-fit review.
     proxy_candidates: usize,
+    #[serde(default)]
+    proxy_review_required: usize,
     certificates_expiring_soon: usize,
 }
 
@@ -221,7 +239,15 @@ struct TlsObservation {
 struct CryptoProfile {
     algorithms: Vec<String>,
     key_bits: Vec<u32>,
+    /// Legacy field; true only when a PQC primitive is observed in a
+    /// successful runtime handshake, never for a source/BOM reference alone.
     pqc_supported: bool,
+    #[serde(default)]
+    pqc_runtime_verified: bool,
+    /// none | library_reference | source_reference | configuration_reference |
+    /// inventory_declaration | runtime_handshake_no_pqc_signal | runtime_negotiated
+    #[serde(default)]
+    pqc_evidence_level: String,
     hybrid_supported: bool,
     quantum_vulnerable: bool,
     #[serde(default)]
@@ -249,6 +275,19 @@ struct Relationship {
     source: String,
     target: String,
     kind: String,
+}
+
+fn is_pqc_algorithm_name(algorithm: &str) -> bool {
+    matches!(
+        algorithm,
+        "ML-KEM" | "Kyber" | "ML-DSA" | "Dilithium" | "Falcon" | "SLH-DSA" | "SPHINCS+"
+    )
+}
+
+fn has_pqc_algorithm(algorithms: &[String]) -> bool {
+    algorithms
+        .iter()
+        .any(|algorithm| is_pqc_algorithm_name(algorithm))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -377,10 +416,12 @@ fn run_command(command: CommandKind) -> Result<()> {
             let report = crypto_scan(&path)?;
             write_json(&out, &report)?;
             println!(
-                "[crypton-sweep] scanned {} source evidence file(s); {} high-risk, {} PQC-capable; wrote {}",
+                "[crypton-sweep] scanned {} source file(s); {} crypto-evidence file(s), {} high-risk, {} PQC signals ({} runtime-confirmed); wrote {}",
+                report.collection.source_files_scanned,
                 report.summary.assets,
                 report.summary.high_risk,
-                report.summary.pqc_ready,
+                report.summary.pqc_signals,
+                report.summary.pqc_runtime_verified,
                 out.display()
             );
         }
@@ -392,8 +433,11 @@ fn run_command(command: CommandKind) -> Result<()> {
                 ReportFormat::Json => write_json(&out, &report)?,
             }
             println!(
-                "[crypton-sweep] report ready: {} assets, {} high-risk, {} PQC-capable",
-                report.summary.assets, report.summary.high_risk, report.summary.pqc_ready
+                "[crypton-sweep] report ready: {} assets, {} high-risk, {} PQC signals ({} runtime-confirmed)",
+                report.summary.assets,
+                report.summary.high_risk,
+                report.summary.pqc_signals,
+                report.summary.pqc_runtime_verified
             );
             println!("[crypton-sweep] wrote {}", out.display());
             if matches!(format, ReportFormat::Html) {
@@ -716,6 +760,7 @@ fn discover(targets: &[String], ports: &str, timeout_ms: u64, use_tls: bool) -> 
                 "Closed or filtered ports are not included as assets.".into(),
                 "A reachable non-TLS service does not reveal its application cryptography without a protocol-aware probe or host agent.".into(),
             ],
+            ..Collection::default()
         },
         scan_started_at,
         scan_timer.elapsed().as_secs_f64() * 1000.0,
@@ -939,6 +984,10 @@ fn probe_openssl(address: &str) -> Result<TlsObservation> {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    parse_openssl_brief(&text)
+}
+
+fn parse_openssl_brief(text: &str) -> Result<TlsObservation> {
     let mut observation = TlsObservation::default();
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
         if line.starts_with("Protocol version:") {
@@ -950,8 +999,25 @@ fn probe_openssl(address: &str) -> Result<TlsObservation> {
         if line.starts_with("Peer signature type:") {
             observation.signature_algorithm = Some(after_colon(line));
         }
-        if line.starts_with("Server Temp Key:") {
-            observation.key_exchange = Some(after_colon(line));
+        if line.starts_with("Server Temp Key:") || line.starts_with("Peer Temp Key:") {
+            let value = after_colon(line);
+            if value.to_lowercase().contains("mlkem")
+                || value.to_lowercase().contains("ml-kem")
+                || value.to_lowercase().contains("kyber")
+            {
+                observation.pqc_group = Some(value.clone());
+            }
+            observation.key_exchange = Some(value);
+        }
+        if line.starts_with("Negotiated TLS1.3 group:") || line.starts_with("Negotiated group:") {
+            let value = after_colon(line);
+            if value.to_lowercase().contains("mlkem")
+                || value.to_lowercase().contains("ml-kem")
+                || value.to_lowercase().contains("kyber")
+            {
+                observation.pqc_group = Some(value.clone());
+            }
+            observation.key_exchange = Some(value);
         }
         observation.raw_evidence.push(line.to_string());
     }
@@ -997,18 +1063,29 @@ fn inventory(path: &PathBuf) -> Result<ScanReport> {
                 ("ecdsa", "ECDSA"),
                 ("x25519", "X25519"),
                 ("ml-kem", "ML-KEM"),
+                ("mlkem", "ML-KEM"),
                 ("kyber", "Kyber"),
                 ("ml-dsa", "ML-DSA"),
+                ("mldsa", "ML-DSA"),
                 ("dilithium", "Dilithium"),
                 ("falcon", "Falcon"),
+                ("slh-dsa", "SLH-DSA"),
+                ("sphincs", "SPHINCS+"),
             ] {
-                if text.contains(needle) {
+                if text.contains(needle) && !crypto.algorithms.iter().any(|item| item == algorithm)
+                {
                     crypto.algorithms.push(algorithm.into());
                 }
             }
-            crypto.pqc_supported = crypto.algorithms.iter().any(|a| {
-                ["ML-KEM", "Kyber", "ML-DSA", "Dilithium", "Falcon"].contains(&a.as_str())
-            });
+            // SBOM/CBOM data declares an inventory signal. It does not prove
+            // that the component is enabled or used by a deployed handshake.
+            crypto.pqc_evidence_level = if has_pqc_algorithm(&crypto.algorithms) {
+                "inventory_declaration".into()
+            } else {
+                "none".into()
+            };
+            crypto.pqc_supported = false;
+            crypto.pqc_runtime_verified = false;
             crypto.quantum_vulnerable = crypto
                 .algorithms
                 .iter()
@@ -1082,17 +1159,33 @@ fn crypto_scan(path: &Path) -> Result<ScanReport> {
     let timer = Instant::now();
     let mut files = Vec::new();
     collect_source_files(path, &mut files)?;
+    let source_files_discovered = files.len();
+    let mut source_files_scanned = 0usize;
+    let mut source_files_skipped = 0usize;
+    let mut source_bytes_scanned = 0u64;
     let mut assets = Vec::new();
     let mut targets = Vec::new();
 
     for file in files {
         let bytes = fs::read(&file)?;
         if bytes.len() > 2 * 1024 * 1024 || bytes.contains(&0) {
+            source_files_skipped += 1;
             continue;
         }
+        source_files_scanned += 1;
+        source_bytes_scanned = source_bytes_scanned.saturating_add(bytes.len() as u64);
         let text = String::from_utf8_lossy(&bytes);
         let lower = text.to_lowercase();
-        let filename = file.to_string_lossy().to_lowercase();
+        let relative_path = file.strip_prefix(path).unwrap_or(file.as_path());
+        let filename = if relative_path.as_os_str().is_empty() {
+            file.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase()
+        } else {
+            relative_path.to_string_lossy().to_lowercase()
+        };
+        let evidence_text = format!("{lower} {filename}");
         let indicators = source_indicators(&lower, &filename);
         if indicators.is_empty() {
             continue;
@@ -1106,38 +1199,47 @@ fn crypto_scan(path: &Path) -> Result<ScanReport> {
             ("secp256", "ECDSA"),
             ("diffie-hellman", "Diffie-Hellman"),
             ("ml-kem", "ML-KEM"),
+            ("mlkem", "ML-KEM"),
+            ("ml_kem", "ML-KEM"),
             ("kyber", "Kyber"),
             ("ml-dsa", "ML-DSA"),
+            ("mldsa", "ML-DSA"),
+            ("ml_dsa", "ML-DSA"),
             ("dilithium", "Dilithium"),
             ("falcon", "Falcon"),
+            ("slh-dsa", "SLH-DSA"),
+            ("slh_dsa", "SLH-DSA"),
+            ("sphincs", "SPHINCS+"),
         ] {
-            if lower.contains(needle) && !crypto.algorithms.iter().any(|a| a == algorithm) {
+            if evidence_text.contains(needle) && !crypto.algorithms.iter().any(|a| a == algorithm) {
                 crypto.algorithms.push(algorithm.into());
             }
         }
-        crypto.pqc_supported = crypto
-            .algorithms
-            .iter()
-            .any(|a| ["ML-KEM", "Kyber", "ML-DSA", "Dilithium", "Falcon"].contains(&a.as_str()));
-        crypto.hybrid_supported =
-            crypto.algorithms.iter().any(|a| a == "X25519") && crypto.pqc_supported;
+        let pqc_reference = has_pqc_algorithm(&crypto.algorithms);
+        crypto.pqc_supported = false;
+        crypto.pqc_runtime_verified = false;
+        crypto.pqc_evidence_level =
+            source_pqc_evidence_level(&file, pqc_reference, &indicators).into();
+        // A source file can mention both X25519 and ML-KEM without using a
+        // hybrid group, so source text never proves hybrid configuration.
+        crypto.hybrid_supported = false;
         crypto.quantum_vulnerable = crypto
             .algorithms
             .iter()
             .any(|a| ["RSA", "ECDSA", "X25519", "Diffie-Hellman"].contains(&a.as_str()));
-        crypto.encryption_observed = true;
+        crypto.encryption_observed = false;
         crypto.evidence = "source_scan".into();
 
         let (mut risk, mut findings, recommendation) = assess(&crypto, None, 0);
-        if !crypto.quantum_vulnerable && !crypto.pqc_supported {
+        if !crypto.quantum_vulnerable && crypto.pqc_evidence_level == "none" {
             risk.score = risk.score.max(10);
-            risk.level = "medium".into();
+            risk.level = risk_level(risk.score).into();
             findings.push(Finding {
                 code: "CRYPTO-OBSERVED".into(),
-                severity: "medium".into(),
+                severity: risk.level.clone(),
                 title: "Cryptographic implementation signal observed".into(),
                 detail: format!(
-                    "Detected {} in source/configuration, but no supported algorithm was identified. Confirm the active runtime configuration.",
+                    "Detected {} in source, but no specific supported algorithm reference was identified. Confirm active build and runtime configuration.",
                     indicators.join(", ")
                 ),
             });
@@ -1145,7 +1247,7 @@ fn crypto_scan(path: &Path) -> Result<ScanReport> {
         if crypto.quantum_vulnerable {
             findings.push(Finding {
                 code: "PQC-SOURCE-001".into(),
-                severity: "high".into(),
+                severity: "medium".into(),
                 title: "Classical cryptography referenced in source".into(),
                 detail: format!(
                     "Detected {}. This is migration evidence, not proof that every deployed connection uses these algorithms.",
@@ -1153,27 +1255,38 @@ fn crypto_scan(path: &Path) -> Result<ScanReport> {
                 ),
             });
         }
-        if crypto.pqc_supported {
+        if pqc_reference {
             findings.push(Finding {
                 code: "PQC-SOURCE-002".into(),
                 severity: "info".into(),
-                title: "Post-quantum cryptography signal detected".into(),
-                detail: "A PQC algorithm or library reference was found. Validate build flags, negotiated groups, and deployment reachability before claiming PQC coverage.".into(),
+                title: "Post-quantum algorithm reference detected".into(),
+                detail: "A PQC algorithm name was found in scanned source or configuration text. This does not prove that a library is linked, the effective configuration enables it, or it is negotiated at runtime.".into(),
             });
         }
 
-        let evidence = text
-            .lines()
-            .enumerate()
-            .filter_map(|(number, line)| {
-                let line_lower = line.to_lowercase();
-                indicators
-                    .iter()
-                    .any(|indicator| line_lower.contains(&indicator.to_lowercase()))
-                    .then(|| format!("{}:{}: {}", file.display(), number + 1, line.trim()))
+        let mut evidence = indicators
+            .iter()
+            .filter(|indicator| filename.contains(&indicator.to_lowercase()))
+            .map(|indicator| {
+                format!(
+                    "{}:[path]: relative path contains indicator {indicator}",
+                    file.display()
+                )
             })
-            .take(12)
             .collect::<Vec<_>>();
+        evidence.extend(
+            text.lines()
+                .enumerate()
+                .filter_map(|(number, line)| {
+                    let line_lower = line.to_lowercase();
+                    indicators
+                        .iter()
+                        .any(|indicator| line_lower.contains(&indicator.to_lowercase()))
+                        .then(|| format!("{}:{}: {}", file.display(), number + 1, line.trim()))
+                })
+                .take(12)
+                .collect::<Vec<_>>(),
+        );
         let id = format!("source:{}", file.display());
         targets.push(id.clone());
         assets.push(Asset {
@@ -1223,8 +1336,13 @@ fn crypto_scan(path: &Path) -> Result<ScanReport> {
         assets,
         Collection {
             method: "Crypton source cryptography scan".into(),
+            source_files_discovered,
+            source_files_scanned,
+            source_files_skipped,
+            source_bytes_scanned,
             limitations: vec![
-                "Static indicators show migration evidence, not runtime negotiation.".into(),
+                "Source and library references are discovery signals, not proof of a linked or enabled algorithm.".into(),
+                "A PQC name in a configuration file is labeled as a configuration reference; effective deployed configuration is not validated.".into(),
                 "Generated code, vendored binaries, feature flags, and inactive code paths may require build and deployment validation.".into(),
                 "Run an authorized network scan or authenticated runtime collector to confirm deployed behavior.".into(),
             ],
@@ -1296,6 +1414,43 @@ fn is_source_candidate(path: &Path) -> bool {
     ) || matches!(lower.as_str(), "makefile" | "cmakelists.txt" | "cargo.toml")
 }
 
+fn is_configuration_file(path: &Path) -> bool {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(
+        extension.as_str(),
+        "yml" | "yaml" | "toml" | "json" | "xml" | "conf" | "cfg" | "ini"
+    ) || matches!(
+        path.file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "makefile" | "cmakelists.txt"
+    )
+}
+
+fn source_pqc_evidence_level(
+    path: &Path,
+    has_algorithm_reference: bool,
+    indicators: &[String],
+) -> &'static str {
+    if has_algorithm_reference {
+        if is_configuration_file(path) {
+            "configuration_reference"
+        } else {
+            "source_reference"
+        }
+    } else if indicators.iter().any(|indicator| indicator == "liboqs") {
+        "library_reference"
+    } else {
+        "none"
+    }
+}
+
 fn source_indicators(text: &str, filename: &str) -> Vec<String> {
     [
         ("openssl", "OpenSSL"),
@@ -1314,10 +1469,17 @@ fn source_indicators(text: &str, filename: &str) -> Vec<String> {
         ("secp256", "secp256/ECDSA"),
         ("diffie-hellman", "Diffie-Hellman"),
         ("ml-kem", "ML-KEM"),
+        ("mlkem", "ML-KEM"),
+        ("ml_kem", "ML-KEM"),
         ("kyber", "Kyber"),
         ("ml-dsa", "ML-DSA"),
+        ("mldsa", "ML-DSA"),
+        ("ml_dsa", "ML-DSA"),
         ("dilithium", "Dilithium"),
         ("falcon", "Falcon"),
+        ("slh-dsa", "SLH-DSA"),
+        ("slh_dsa", "SLH-DSA"),
+        ("sphincs", "SPHINCS+"),
     ]
     .iter()
     .filter(|(needle, _)| text.contains(needle) || filename.contains(needle))
@@ -1375,6 +1537,14 @@ fn export_cyclonedx(report: &ScanReport, kind: CycloneDxKind) -> CycloneDxBom {
                 },
             ));
         }
+        properties.push(property(
+            "crypton.pqc_evidence_level",
+            &asset.crypto.pqc_evidence_level,
+        ));
+        properties.push(property(
+            "crypton.pqc_runtime_verified",
+            &asset.crypto.pqc_runtime_verified.to_string(),
+        ));
         components.push(CycloneDxComponent {
             component_type: "library".into(),
             name: if is_network {
@@ -1494,7 +1664,7 @@ fn assess(
     let mut findings = Vec::new();
     if crypto.quantum_vulnerable {
         score = score.saturating_add(45);
-        findings.push(Finding { code: "PQC-001".into(), severity: "high".into(), title: "Classical cryptography detected".into(), detail: "RSA, elliptic-curve, or finite-field key exchange remains exposed to a future cryptographically relevant quantum computer.".into() });
+        findings.push(Finding { code: "PQC-001".into(), severity: "medium".into(), title: "Classical cryptography indicator".into(), detail: "The recorded evidence includes RSA, elliptic-curve, or finite-field cryptography. Source and inventory references need runtime confirmation before being treated as active use.".into() });
     }
     if tls.is_some() && !crypto.pqc_supported {
         score = score.saturating_add(25);
@@ -1510,8 +1680,8 @@ fn assess(
         findings.push(Finding {
             code: "MQTT-001".into(),
             severity: "high".into(),
-            title: "Plain MQTT listener observed".into(),
-            detail: "TCP port 1883 conventionally carries MQTT without TLS. This scan cannot verify payload confidentiality or device identity on this endpoint.".into(),
+            title: "TCP port 1883 requires MQTT review".into(),
+            detail: "Port 1883 conventionally carries MQTT without TLS. This scan identifies the reachable port; it does not confirm the application protocol, payload protection, or device identity.".into(),
         });
     } else if tls.is_none() && port != 0 {
         score = score.saturating_add(10);
@@ -1533,19 +1703,16 @@ fn assess(
                     .into(),
         });
     }
-    let level = if score >= 60 {
-        "high"
-    } else if score >= 30 {
-        "medium"
-    } else {
-        "low"
-    };
+    let score = score.min(100);
+    let level = risk_level(score);
     let recommendation = if port == 1883 {
-        "Protect this brownfield MQTT path with MQTT over TLS/PQC or a Crypton proxy; then verify the secured listener."
-    } else if crypto.quantum_vulnerable {
-        "Prioritize discovery and evaluate a Crypton proxy or SDK migration path."
-    } else if crypto.pqc_supported {
+        "Confirm the protocol and protection on the reachable TCP/1883 service; if it is plain MQTT, assess MQTT/TLS or a compatible proxy route."
+    } else if crypto.pqc_runtime_verified {
         "Validate algorithm policy and add interoperability evidence."
+    } else if crypto.quantum_vulnerable && tls.is_some() {
+        "Plan a migration for the observed classical TLS profile; compare a native update with a proxy route that fits the application topology."
+    } else if crypto.quantum_vulnerable {
+        "Review this classical-cryptography reference in its source or inventory context, confirm deployed use, then choose a migration route."
     } else if tls.is_none() && port != 0 {
         "Run a protocol-aware probe or deploy an authenticated collector before declaring this service secure."
     } else {
@@ -1559,6 +1726,37 @@ fn assess(
         findings,
         recommendation.into(),
     )
+}
+
+fn risk_level(score: u8) -> &'static str {
+    if score >= 60 {
+        "high"
+    } else if score >= 30 {
+        "medium"
+    } else {
+        "low"
+    }
+}
+
+fn is_classical_only_tls(asset: &Asset) -> bool {
+    asset.port != 0
+        && asset.reachable
+        && asset.tls.is_some()
+        && asset.crypto.quantum_vulnerable
+        && !asset.crypto.pqc_runtime_verified
+}
+
+fn needs_proxy_fit_review(asset: &Asset) -> bool {
+    if asset.port == 0 || !asset.reachable || asset.crypto.pqc_runtime_verified {
+        return false;
+    }
+    let conventional_mqtt_port = asset.port == 1883
+        && asset
+            .findings
+            .iter()
+            .any(|finding| finding.code == "MQTT-001");
+    let observed_classical_tls = asset.tls.is_some() && asset.crypto.quantum_vulnerable;
+    conventional_mqtt_port || observed_classical_tls
 }
 
 fn crypto_from_tls(tls: Option<&TlsObservation>) -> CryptoProfile {
@@ -1579,28 +1777,46 @@ fn crypto_from_tls(tls: Option<&TlsObservation>) -> CryptoProfile {
         for (needle, algorithm) in [
             ("rsa", "RSA"),
             ("ecdsa", "ECDSA"),
+            ("secp256", "ECDSA"),
             ("x25519", "X25519"),
+            ("ml-kem", "ML-KEM"),
             ("mlkem", "ML-KEM"),
             ("kyber", "Kyber"),
+            ("ml-dsa", "ML-DSA"),
             ("mldsa", "ML-DSA"),
             ("dilithium", "Dilithium"),
             ("falcon", "Falcon"),
+            ("slh-dsa", "SLH-DSA"),
+            ("sphincs", "SPHINCS+"),
         ] {
             if text.contains(needle) {
                 crypto.algorithms.push(algorithm.into());
             }
         }
     }
-    crypto.pqc_supported = crypto
-        .algorithms
-        .iter()
-        .any(|a| ["ML-KEM", "Kyber", "ML-DSA", "Dilithium", "Falcon"].contains(&a.as_str()));
+    crypto.pqc_runtime_verified = has_pqc_algorithm(&crypto.algorithms);
+    crypto.pqc_supported = crypto.pqc_runtime_verified;
+    let kex = tls
+        .and_then(|observation| observation.key_exchange.as_deref())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let classical_kem = kex.contains("x25519")
+        || kex.contains("secp256")
+        || kex.contains("p-256")
+        || kex.contains("prime256v1");
     crypto.hybrid_supported =
-        crypto.algorithms.iter().any(|a| a == "X25519") && crypto.pqc_supported;
+        classical_kem && (kex.contains("mlkem") || kex.contains("ml-kem") || kex.contains("kyber"));
+    crypto.pqc_evidence_level = if crypto.pqc_runtime_verified {
+        "runtime_negotiated".into()
+    } else if tls.is_some() {
+        "runtime_handshake_no_pqc_signal".into()
+    } else {
+        "none".into()
+    };
     crypto.quantum_vulnerable = crypto
         .algorithms
         .iter()
-        .any(|a| ["RSA", "ECDSA", "X25519"].contains(&a.as_str()));
+        .any(|a| ["RSA", "ECDSA", "X25519", "Diffie-Hellman"].contains(&a.as_str()));
     crypto.encryption_observed = tls.is_some();
     crypto
 }
@@ -1639,17 +1855,21 @@ fn finalize_report(
         summary.services += usize::from(asset.port != 0);
         summary.reachable += usize::from(asset.reachable);
         summary.tls_services += usize::from(asset.tls.is_some());
-        summary.pqc_ready += usize::from(asset.crypto.pqc_supported);
-        summary.classical_only +=
-            usize::from(asset.crypto.quantum_vulnerable && !asset.crypto.pqc_supported);
+        summary.pqc_ready += usize::from(asset.crypto.pqc_runtime_verified);
+        summary.pqc_runtime_verified += usize::from(asset.crypto.pqc_runtime_verified);
+        summary.pqc_signals += usize::from(matches!(
+            asset.crypto.pqc_evidence_level.as_str(),
+            "library_reference"
+                | "source_reference"
+                | "configuration_reference"
+                | "inventory_declaration"
+                | "runtime_negotiated"
+        ));
+        summary.classical_only += usize::from(is_classical_only_tls(asset));
         summary.high_risk += usize::from(asset.risk.level == "high");
-        summary.proxy_candidates += usize::from(
-            (asset.crypto.quantum_vulnerable && !asset.crypto.pqc_supported)
-                || asset
-                    .findings
-                    .iter()
-                    .any(|finding| finding.code == "MQTT-001"),
-        );
+        let proxy_review_required = needs_proxy_fit_review(asset);
+        summary.proxy_candidates += usize::from(proxy_review_required);
+        summary.proxy_review_required += usize::from(proxy_review_required);
     }
     let mut relationships = Vec::new();
     for asset in &assets {
@@ -1870,8 +2090,13 @@ fn startup_animation(disabled: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{dashboard_path, expand_targets, parse_ports, shell_command_args};
-    use std::path::PathBuf;
+    use super::{
+        assess, crypto_from_tls, dashboard_path, expand_targets, finalize_report,
+        is_classical_only_tls, needs_proxy_fit_review, parse_openssl_brief, parse_ports,
+        risk_level, shell_command_args, source_indicators, Asset, Collection, CryptoProfile,
+        Finding, Risk, TlsObservation,
+    };
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn expands_cidr_and_deduplicates_targets() {
@@ -1926,5 +2151,225 @@ mod tests {
             shell_command_args("crypton-sweep dashboard 'reports/a.json'").unwrap(),
             vec!["dashboard", "reports/a.json"]
         );
+    }
+
+    #[test]
+    fn recognizes_standardized_and_pre_standard_pqc_names() {
+        for (reference, expected) in [
+            ("ML-KEM-768", "ML-KEM"),
+            ("ML_KEM_768", "ML-KEM"),
+            ("ML-DSA-65", "ML-DSA"),
+            ("ML_DSA_65", "ML-DSA"),
+            ("SLH-DSA-SHA2-128s", "SLH-DSA"),
+            ("SLH_DSA_SHA2_128s", "SLH-DSA"),
+            ("SPHINCS+-SHA2-128s", "SPHINCS+"),
+            ("Kyber768", "Kyber"),
+            ("Dilithium3", "Dilithium"),
+            ("Falcon-512", "Falcon"),
+        ] {
+            let findings = source_indicators(&reference.to_ascii_lowercase(), "fixture.c");
+            assert!(
+                findings.iter().any(|finding| finding == expected),
+                "{reference}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_and_classifies_a_negotiated_hybrid_kem_group() {
+        let tls = parse_openssl_brief(
+            "Protocol version: TLSv1.3\nCiphersuite: TLS_AES_256_GCM_SHA384\nNegotiated TLS1.3 group: X25519MLKEM768\nPeer signature type: ECDSA\n",
+        )
+        .unwrap();
+        let crypto = crypto_from_tls(Some(&tls));
+        assert!(crypto.pqc_runtime_verified);
+        assert!(crypto.hybrid_supported);
+        assert_eq!(crypto.pqc_evidence_level, "runtime_negotiated");
+    }
+
+    #[test]
+    fn a_pqc_signature_does_not_claim_a_hybrid_kem() {
+        let tls = TlsObservation {
+            version: Some("TLSv1.3".into()),
+            key_exchange: Some("X25519".into()),
+            signature_algorithm: Some("ML-DSA-65".into()),
+            ..TlsObservation::default()
+        };
+        let crypto = crypto_from_tls(Some(&tls));
+        assert!(crypto.pqc_runtime_verified);
+        assert!(!crypto.hybrid_supported);
+    }
+
+    #[test]
+    fn risk_score_has_documented_bands_and_a_100_point_ceiling() {
+        assert_eq!(risk_level(29), "low");
+        assert_eq!(risk_level(30), "medium");
+        assert_eq!(risk_level(60), "high");
+
+        let classical = CryptoProfile {
+            quantum_vulnerable: true,
+            ..CryptoProfile::default()
+        };
+        let (risk, _, _) = assess(&classical, None, 0);
+        assert_eq!(risk.score, 45);
+        assert_eq!(risk.level, "medium");
+        let (risk, _, _) = assess(&classical, Some(&TlsObservation::default()), 1883);
+        assert_eq!(risk.score, 100);
+        assert_eq!(risk.level, "high");
+    }
+
+    #[test]
+    fn config_file_extension_is_detected_separately_from_source() {
+        assert!(super::is_configuration_file(Path::new("crypto.yaml")));
+        assert!(super::is_configuration_file(Path::new("settings.toml")));
+        assert!(!super::is_configuration_file(Path::new("handshake.c")));
+        assert_eq!(
+            super::source_pqc_evidence_level(Path::new("crypto.yaml"), true, &[]),
+            "configuration_reference"
+        );
+        assert_eq!(
+            super::source_pqc_evidence_level(Path::new("pq_adapter.c"), false, &["liboqs".into()]),
+            "library_reference"
+        );
+    }
+
+    #[test]
+    fn static_pqc_and_classical_references_do_not_count_as_runtime_categories() {
+        let source_asset = Asset {
+            port: 0,
+            reachable: true,
+            crypto: CryptoProfile {
+                quantum_vulnerable: true,
+                pqc_supported: false,
+                pqc_runtime_verified: false,
+                pqc_evidence_level: "source_reference".into(),
+                ..CryptoProfile::default()
+            },
+            ..Asset::default()
+        };
+
+        assert!(!is_classical_only_tls(&source_asset));
+        assert!(!needs_proxy_fit_review(&source_asset));
+    }
+
+    #[test]
+    fn classical_tls_and_runtime_pqc_are_separate_from_proxy_fit() {
+        let classical_tls = Asset {
+            port: 443,
+            reachable: true,
+            tls: Some(TlsObservation::default()),
+            crypto: CryptoProfile {
+                quantum_vulnerable: true,
+                ..CryptoProfile::default()
+            },
+            ..Asset::default()
+        };
+        assert!(is_classical_only_tls(&classical_tls));
+        assert!(needs_proxy_fit_review(&classical_tls));
+
+        let pqc_tls = Asset {
+            crypto: CryptoProfile {
+                quantum_vulnerable: true,
+                pqc_supported: true,
+                pqc_runtime_verified: true,
+                pqc_evidence_level: "runtime_negotiated".into(),
+                ..CryptoProfile::default()
+            },
+            ..classical_tls.clone()
+        };
+        assert!(!is_classical_only_tls(&pqc_tls));
+        assert!(!needs_proxy_fit_review(&pqc_tls));
+    }
+
+    #[test]
+    fn port_1883_is_a_proxy_fit_review_signal_not_protocol_confirmation() {
+        let port_1883 = Asset {
+            port: 1883,
+            reachable: true,
+            findings: vec![Finding {
+                code: "MQTT-001".into(),
+                severity: "high".into(),
+                title: "TCP port 1883 requires MQTT review".into(),
+                detail: "The port is reachable; the application protocol is not confirmed.".into(),
+            }],
+            ..Asset::default()
+        };
+
+        assert!(needs_proxy_fit_review(&port_1883));
+        assert!(!is_classical_only_tls(&port_1883));
+    }
+
+    #[test]
+    fn summary_counts_keep_static_runtime_and_review_categories_distinct() {
+        let source_reference = Asset {
+            port: 0,
+            reachable: true,
+            crypto: CryptoProfile {
+                quantum_vulnerable: true,
+                pqc_evidence_level: "source_reference".into(),
+                ..CryptoProfile::default()
+            },
+            ..Asset::default()
+        };
+        let classical_tls = Asset {
+            port: 443,
+            reachable: true,
+            tls: Some(TlsObservation::default()),
+            crypto: CryptoProfile {
+                quantum_vulnerable: true,
+                ..CryptoProfile::default()
+            },
+            risk: Risk {
+                score: 70,
+                level: "high".into(),
+            },
+            ..Asset::default()
+        };
+        let pqc_tls = Asset {
+            crypto: CryptoProfile {
+                pqc_supported: true,
+                pqc_runtime_verified: true,
+                pqc_evidence_level: "runtime_negotiated".into(),
+                ..CryptoProfile::default()
+            },
+            risk: Risk {
+                score: 0,
+                level: "low".into(),
+            },
+            ..classical_tls.clone()
+        };
+        let port_1883 = Asset {
+            port: 1883,
+            reachable: true,
+            findings: vec![Finding {
+                code: "MQTT-001".into(),
+                severity: "high".into(),
+                title: "TCP port 1883 requires MQTT review".into(),
+                detail: "The port is reachable; the application protocol is not confirmed.".into(),
+            }],
+            risk: Risk {
+                score: 70,
+                level: "high".into(),
+            },
+            ..Asset::default()
+        };
+
+        let report = finalize_report(
+            "test",
+            true,
+            Vec::new(),
+            vec![source_reference, classical_tls, pqc_tls, port_1883],
+            Collection::default(),
+            "test-start".into(),
+            0.0,
+        );
+
+        assert_eq!(report.summary.pqc_signals, 2);
+        assert_eq!(report.summary.pqc_runtime_verified, 1);
+        assert_eq!(report.summary.pqc_ready, 1);
+        assert_eq!(report.summary.classical_only, 1);
+        assert_eq!(report.summary.proxy_review_required, 2);
+        assert_eq!(report.summary.proxy_candidates, 2);
+        assert_eq!(report.summary.high_risk, 2);
     }
 }
