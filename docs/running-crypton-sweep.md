@@ -74,6 +74,6 @@ The port-1883 rule is deliberately described as a review signal. The scanner see
 
 ## Interpreting the Mosquitto scan time
 
-The checked-in release-mode source-scan benchmark reports Mosquitto at **0.064383 seconds on average (sample standard deviation 0.003774)**. It averages 30 invocations of the prebuilt Crypton Sweep 0.1.2 binary over the same Mosquitto source revision: 1,503 files and 6,619,297 bytes. Each invocation scans the source tree and writes a JSON result. This is not a network scan, an HTML render, or a build time.
+The Mosquitto release-mode source-scan measurement reports **0.064383 seconds on average (sample standard deviation 0.003774)**. It averages 30 invocations of the prebuilt Crypton Sweep 0.1.2 binary over the same Mosquitto source revision: 1,503 files and 6,619,297 bytes. Each invocation scans the source tree and writes a JSON result. This is not a network scan, an HTML render, or a build time.
 
 The approximately **1.56-second** value cited for Section 3.3 has no matching benchmark record, command, or timing boundary in this repository. Its exact scope cannot be established from the available project files, so the two numbers should not be presented as a like-for-like speedup or regression.
